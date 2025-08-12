@@ -1,0 +1,35 @@
+{
+    "configurations": [
+        {
+            "name": "Win32",
+            "includePath": [
+                "${workspaceFolder}/**",
+                "D:/Anaconda3/envs/pyml/lib/site-packages/torch/include",
+                "D:/Anaconda3/envs/pyml/lib/site-packages/torch/include/torch/csrc/api/include",
+                "D:/Anaconda3/envs/pyml/include",
+                "C:/Program Files/Microsoft Visual Studio/2022/*/VC/Tools/MSVC/*/include",
+                "C:/Program Files (x86)/Windows Kits/10/Include/*/ucrt",
+                "C:/Program Files (x86)/Windows Kits/10/Include/*/shared",
+                "C:/Program Files (x86)/Windows Kits/10/Include/*/um"
+            ],
+            "defines": [
+                "_DEBUG",
+                "UNICODE",
+                "_UNICODE",
+                "TORCH_ASSERT_ONLY_METHOD_OPERATORS",
+                "AT_PER_OPERATOR_HEADERS"
+            ],
+            "windowsSdkVersion": "10.0.22621.0",
+            "compilerPath": "C:/Program Files/Microsoft Visual Studio/2022/Community/VC/Tools/MSVC/14.40.33807/bin/Hostx64/x64/cl.exe",
+            "cStandard": "c17",
+            "cppStandard": "c++17",
+            "intelliSenseMode": "windows-msvc-x64",
+            "configurationProvider": "ms-vscode.cmake-tools",
+            "compilerArgs": [
+                "/std:c++17",
+                "/O2"
+            ]
+        }
+    ],
+    "version": 4
+}
