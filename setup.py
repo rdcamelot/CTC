@@ -1,26 +1,46 @@
-from setuptools import setup
+"""
+完整 CTC Loss 扩展构建脚本
+基于第四部分的完整包装器实现方案
+"""
 from torch.utils.cpp_extension import CppExtension, BuildExtension
+from setuptools import setup
 import torch
 
+# 🎯 扩展配置
+ext_modules = [
+    CppExtension(
+        name='ctc_loss_complete',
+        sources=[
+            'ctc_loss_complete.cpp',
+        ],
+        extra_compile_args={
+            'cxx': ['-O3', '-std=c++17'],  # 优化和 C++17 支持
+        },
+        extra_link_args=[],
+    )
+]
+
+# 📦 包设置
 setup(
-    name='ctc_loss_cpp',
+    name='ctc_loss_complete',
     version='1.0.0',
-    description='CTC Loss CPU implementation for PyTorch',
-    ext_modules=[
-        CppExtension(
-            name='ctc_loss_cpp',
-            sources=['simple_ctc.cpp'],  # 使用简化版本
-            include_dirs=[
-                # PyTorch 头文件目录
-                torch.utils.cpp_extension.include_paths(),
-            ],
-            define_macros=[
-                ('TORCH_EXTENSION_NAME', 'ctc_loss_cpp'),  # 定义模块名
-            ],
-        ),
-    ],
+    author='GitHub Copilot',
+    author_email='copilot@github.com',
+    description='Complete CTC Loss implementation for PyTorch',
+    long_description='A complete implementation of CTC Loss based on PyTorch internal code',
+    ext_modules=ext_modules,
     cmdclass={
-        'build_ext': BuildExtension.with_options(use_ninja=False)  # 不使用ninja，使用标准构建
+        'build_ext': BuildExtension.with_options(use_ninja=False)
     },
-    zip_safe=False,
+    python_requires='>=3.8',
+    install_requires=[
+        'torch>=1.9.0',
+    ],
+    classifiers=[
+        'Development Status :: 4 - Beta',
+        'Intended Audience :: Developers',
+        'License :: OSI Approved :: MIT License',
+        'Programming Language :: Python :: 3',
+        'Programming Language :: C++',
+    ],
 )
