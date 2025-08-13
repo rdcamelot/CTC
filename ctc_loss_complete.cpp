@@ -14,6 +14,7 @@
 #include <cmath>
 #include <limits>
 
+// 自定义命名空间，避免和 PyTorch 冲突
 namespace ctc_loss_impl {
 
 // 🔸 常量定义
@@ -234,6 +235,7 @@ at::Tensor ctc_loss_batch_impl(
  * 🎭 主要包装函数
  * 提供类型分发和参数验证
  */
+// 包装函数，提供 PyTorch 兼容窗口
 at::Tensor ctc_loss_complete(
     const at::Tensor& log_probs,
     const at::Tensor& targets,
@@ -269,9 +271,8 @@ at::Tensor ctc_loss_complete(
     });
 }
 
-/**
- * 🐍 Python 模块绑定
- */
+
+// Python 模块绑定
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.doc() = "Complete CTC Loss implementation based on PyTorch LossCTC.cpp";
     
