@@ -1,15 +1,21 @@
 #!/usr/bin/env python3
 """
 🎯 CTC Loss 完整实现演示程序
-演示如何使用编译后的 ctc_loss_complete 扩展模块
+演示如何使用编译后的 ctc_ext 扩展模块
 
 作者: GitHub Copilot
 日期: 2025-08-13
 """
 
+import os
 import torch
 import torch.nn.functional as F
-import ctc_loss_complete
+# 在 Windows 上添加 Torch DLL 搜索路径，避免 'DLL load failed' 错误
+torch_lib = os.path.join(os.path.dirname(torch.__file__), "lib")
+os.add_dll_directory(torch_lib)
+import ctc_ext as ctc_loss_module
+# 验证加载自定义扩展版本
+print(f"Loaded CTC extension version: {ctc_loss_module.version()}")
 import time
 import numpy as np
 
@@ -45,7 +51,7 @@ def test_basic_usage():
     
     # 🚀 使用我们的 CTC Loss 实现
     print("\n🔥 计算 CTC Loss...")
-    our_loss = ctc_loss_complete.ctc_loss(
+    our_loss = ctc_loss_module.ctc_loss(
         log_probs=log_probs,
         targets=targets,
         input_lengths=input_lengths,
@@ -58,6 +64,11 @@ def test_basic_usage():
     print(f"  损失值形状: {our_loss.shape}")
     print(f"  平均损失: {our_loss.mean().item():.4f}")
     print(f"  损失范围: [{our_loss.min().item():.4f}, {our_loss.max().item():.4f}]")
+    # ✅ 验证自动微分支持
+    log_probs.requires_grad_()
+    loss_sum = our_loss.sum()
+    loss_sum.backward()
+    print(f"  gradient shape: {log_probs.grad.shape}, mean grad: {log_probs.grad.mean().item():.6f}")
 
 def test_comparison_with_pytorch():
     """⚖️ 与 PyTorch 官方实现对比"""
@@ -81,7 +92,7 @@ def test_comparison_with_pytorch():
     
     # 我们的实现
     print("\n🔥 计算我们的实现...")
-    our_loss = ctc_loss_complete.ctc_loss(
+    our_loss = ctc_loss_module.ctc_loss(
         log_probs, targets, input_lengths, target_lengths, blank=0
     )
     
@@ -130,7 +141,7 @@ def test_performance():
     # 预热
     print("🔥 预热运行...")
     for _ in range(3):
-        _ = ctc_loss_complete.ctc_loss(
+        _ = ctc_loss_module.ctc_loss(
             log_probs, targets, input_lengths, target_lengths
         )
         _ = F.ctc_loss(
@@ -145,7 +156,7 @@ def test_performance():
     # 测试我们的实现
     start_time = time.time()
     for _ in range(num_runs):
-        our_loss = ctc_loss_complete.ctc_loss(
+        our_loss = ctc_loss_module.ctc_loss(
             log_probs, targets, input_lengths, target_lengths
         )
     our_time = (time.time() - start_time) / num_runs
@@ -186,7 +197,7 @@ def test_edge_cases():
     target_lengths = torch.zeros(N, dtype=torch.long)
     
     try:
-        loss = ctc_loss_complete.ctc_loss(
+        loss = ctc_loss_module.ctc_loss(
             log_probs, targets, input_lengths, target_lengths
         )
         print(f"  ✅ 空目标测试成功，损失: {loss}")
@@ -199,7 +210,7 @@ def test_edge_cases():
     target_lengths = torch.ones(N, dtype=torch.long)
     
     try:
-        loss = ctc_loss_complete.ctc_loss(
+        loss = ctc_loss_module.ctc_loss(
             log_probs, targets, input_lengths, target_lengths
         )
         print(f"  ✅ 单字符测试成功，损失: {loss}")
@@ -210,7 +221,7 @@ def test_edge_cases():
     print("\n🔍 测试3: Float64 数据类型")
     log_probs_64 = log_probs.double()
     try:
-        loss = ctc_loss_complete.ctc_loss(
+        loss = ctc_loss_module.ctc_loss(
             log_probs_64, targets, input_lengths, target_lengths
         )
         print(f"  ✅ Float64 测试成功，损失: {loss}")
@@ -272,7 +283,7 @@ def demo_speech_recognition():
     
     # 计算 CTC Loss
     print(f"\n🧮 计算 CTC Loss...")
-    ctc_losses = ctc_loss_complete.ctc_loss(
+    ctc_losses = ctc_loss_module.ctc_loss(
         log_probs=log_probs,
         targets=targets,
         input_lengths=input_lengths,
@@ -285,20 +296,38 @@ def demo_speech_recognition():
     for i, (text, loss) in enumerate(zip(texts, ctc_losses)):
         print(f"  \"{text}\": {loss.item():.4f}")
     
-    print(f"\n📈 统计信息:")
-    print(f"  平均损失: {ctc_losses.mean().item():.4f}")
-    print(f"  最小损失: {ctc_losses.min().item():.4f}")
-    print(f"  最大损失: {ctc_losses.max().item():.4f}")
+    # 官方实现对比
+    print(f"\n🏛️ 官方实现对比...")
+    with torch.no_grad():
+        official_losses = F.ctc_loss(
+            log_probs, targets, input_lengths, target_lengths,
+            blank=0, reduction='none'
+        )
+    
+    print(f"\n📊 官方实现损失:")
+    for i, (text, loss) in enumerate(zip(texts, official_losses)):
+        print(f"  \"{text}\": {loss.item():.4f}")
+    
+    # 对比结果
+    diff = torch.abs(ctc_losses - official_losses)
+    print(f"\n📉 差异对比:")
+    print(f"  最大差异: {diff.max().item():.6f}")
+    print(f"  平均差异: {diff.mean().item():.6f}")
+    
+    if diff.max().item() < 1e-3:
+        print("  ✅ 差异在可接受范围内")
+    else:
+        print("  ⚠️ 存在较大差异，请检查实现")
 
 def main():
     """🎯 主程序"""
     print("🎉 欢迎使用 CTC Loss 完整实现演示程序！")
-    print("📝 本程序展示如何使用编译后的 ctc_loss_complete 扩展模块")
+    print("📝 本程序展示如何使用编译后的 ctc_ext 扩展模块")
     
     try:
         # 验证模块加载
-        print(f"\n✅ 成功导入 ctc_loss_complete 模块")
-        print(f"📋 可用函数: {dir(ctc_loss_complete)}")
+        print(f"\n✅ 成功导入 ctc_ext 模块")
+        print(f"📋 可用函数: {dir(ctc_loss_module)}")
         
         # 运行所有测试
         test_basic_usage()

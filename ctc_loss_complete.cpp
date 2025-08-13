@@ -6,6 +6,8 @@
  */
 
 #include <torch/extension.h>
+// 引入 LossCTC.cpp 中的原始 CTC 算法实现（包括前向和后向模板）
+#include "LossCTC.cpp"
 #include <ATen/ATen.h>
 #include <ATen/Parallel.h>
 #include <ATen/Dispatch.h>
@@ -231,61 +233,87 @@ at::Tensor ctc_loss_batch_impl(
 
 } // namespace ctc_loss_impl
 
-/**
- * 🎭 主要包装函数
- * 提供类型分发和参数验证
- */
-// 包装函数，提供 PyTorch 兼容窗口
-at::Tensor ctc_loss_complete(
-    const at::Tensor& log_probs,
-    const at::Tensor& targets,
-    const at::Tensor& input_lengths,
-    const at::Tensor& target_lengths,
-    int64_t blank = 0,
-    bool time_major = true
-) {
-    // 📋 参数验证
-    TORCH_CHECK(log_probs.dim() == 3, 
-                "log_probs must be 3D (T,N,C) or (N,T,C)");
-    TORCH_CHECK(targets.dim() == 2,
-                "targets must be 2D (N,S)");
-    TORCH_CHECK(input_lengths.dim() == 1,
-                "input_lengths must be 1D (N,)");
-    TORCH_CHECK(target_lengths.dim() == 1,
-                "target_lengths must be 1D (N,)");
-    
-    int64_t batch_size = time_major ? log_probs.size(1) : log_probs.size(0);
-    TORCH_CHECK(targets.size(0) == batch_size,
-                "batch size mismatch between log_probs and targets");
-    TORCH_CHECK(input_lengths.size(0) == batch_size,
-                "batch size mismatch with input_lengths");
-    TORCH_CHECK(target_lengths.size(0) == batch_size,
-                "batch size mismatch with target_lengths");
-    
-    // 🎯 类型分发
-    return AT_DISPATCH_FLOATING_TYPES(log_probs.scalar_type(), "ctc_loss_complete", [&] {
-        using target_t = int64_t;  // 假设目标总是 int64
-        return ctc_loss_impl::ctc_loss_batch_impl<scalar_t, target_t>(
-            log_probs, targets, input_lengths, target_lengths, blank, time_major
-        );
-    });
+// ====== 自定义 Autograd Function，支持前向与反向 ======
+class CTCLossFunction : public torch::autograd::Function<CTCLossFunction> {
+public:
+  // 前向：计算 loss，并保存需要的中间值用于反向
+    static torch::Tensor forward(torch::autograd::AutogradContext *ctx,
+                                                             const torch::Tensor &log_probs,
+                                                             const torch::Tensor &targets,
+                                                             const torch::Tensor &input_lengths,
+                                                             const torch::Tensor &target_lengths,
+                                                             int64_t blank,
+                                                             bool /*time_major*/) {
+        // 准备 CPU IntArrayRef 长度参数
+        auto ilc = input_lengths.to(torch::kCPU).to(torch::kLong).contiguous();
+        auto tlc = target_lengths.to(torch::kCPU).to(torch::kLong).contiguous();
+        at::IntArrayRef il(ilc.data_ptr<int64_t>(), ilc.numel());
+        at::IntArrayRef tl(tlc.data_ptr<int64_t>(), tlc.numel());
+        // 调用 LossCTC.cpp 中的前向模板，返回 neg_log_likelihood 和 log_alpha
+        torch::Tensor neg_nll, log_alpha;
+        AT_DISPATCH_FLOATING_TYPES(log_probs.scalar_type(), "ctc_loss_cpu_forward", [&]() {
+            using scalar_t = scalar_t;
+            using native_t = at::ScalarType;
+            if (targets.scalar_type() == at::kLong) {
+                std::tie(neg_nll, log_alpha) = at::native::ctc_loss_cpu_template<scalar_t, native_t::kLong>(
+                        log_probs, targets, il, tl, blank);
+            } else {
+                std::tie(neg_nll, log_alpha) = at::native::ctc_loss_cpu_template<scalar_t, native_t::kInt>(
+                        log_probs, targets, il, tl, blank);
+            }
+        });
+        // 保存用于 backward
+        ctx->save_for_backward({log_probs, targets, input_lengths, target_lengths, neg_nll, log_alpha});
+        ctx->saved_data["blank"] = blank;
+        return neg_nll;
+    }
+
+  // 反向：给定 grad_output, 实现 CTC Loss 的梯度计算
+    static torch::autograd::tensor_list backward(torch::autograd::AutogradContext *ctx,
+                                                                                             torch::autograd::tensor_list grad_outputs) {
+        // 获取保存变量和中间结果
+        auto saved = ctx->get_saved_variables();
+        auto log_probs = saved[0];
+        auto targets = saved[1];
+        auto input_lengths = saved[2];
+        auto target_lengths = saved[3];
+        auto neg_nll = saved[4];
+        auto log_alpha = saved[5];
+        int64_t blank = ctx->saved_data["blank"].toInt();
+        torch::Tensor grad_out = grad_outputs[0];
+        // 准备 CPU IntArrayRef
+        auto ilc = input_lengths.to(torch::kCPU).to(torch::kLong).contiguous();
+        auto tlc = target_lengths.to(torch::kCPU).to(torch::kLong).contiguous();
+        at::IntArrayRef il(ilc.data_ptr<int64_t>(), ilc.numel());
+        at::IntArrayRef tl(tlc.data_ptr<int64_t>(), tlc.numel());
+        // 调用 LossCTC.cpp 中的后向模板
+        torch::Tensor grad_log_probs;
+        AT_DISPATCH_FLOATING_TYPES(log_probs.scalar_type(), "ctc_loss_cpu_backward", [&]() {
+            using scalar_t = scalar_t;
+            using native_t = at::ScalarType;
+            if (targets.scalar_type() == at::kLong) {
+                grad_log_probs = at::native::ctc_loss_backward_cpu_template<scalar_t, native_t::kLong>(
+                    grad_out, log_probs, targets, il, tl,
+                    neg_nll, log_alpha, blank, /*zero_infinity=*/false);
+            } else {
+                grad_log_probs = at::native::ctc_loss_backward_cpu_template<scalar_t, native_t::kInt>(
+                    grad_out, log_probs, targets, il, tl,
+                    neg_nll, log_alpha, blank, /*zero_infinity=*/false);
+            }
+        });
+        // 返回梯度
+        return {grad_log_probs, torch::Tensor(), torch::Tensor(), torch::Tensor(), torch::Tensor(), torch::Tensor()};
+    }
+ };
+
+// 替代 ctc_loss_complete，调用 Autograd Function
+torch::Tensor ctc_loss_complete(const torch::Tensor &log_probs,
+                                const torch::Tensor &targets,
+                                const torch::Tensor &input_lengths,
+                                const torch::Tensor &target_lengths,
+                                int64_t blank,
+                                bool time_major) {
+  return CTCLossFunction::apply(log_probs, targets, input_lengths, target_lengths, blank, time_major);
 }
 
-
-// Python 模块绑定
-PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
-    m.doc() = "Complete CTC Loss implementation based on PyTorch LossCTC.cpp";
-    
-    m.def("ctc_loss", &ctc_loss_complete, 
-          "Compute CTC Loss with complete functionality",
-          py::arg("log_probs"), 
-          py::arg("targets"),
-          py::arg("input_lengths"), 
-          py::arg("target_lengths"),
-          py::arg("blank") = 0,
-          py::arg("time_major") = true);
-    
-    m.def("log_add", [](double a, double b) {
-        return ctc_loss_impl::log_add(a, b);
-    }, "Numerically stable log addition");
-}
+// 旧的 ctc_loss_complete 函数已被替换，自定义函数将在 wrapper 中绑定
