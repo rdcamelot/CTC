@@ -6,8 +6,6 @@
  */
 
 #include <torch/extension.h>
-// 引入 LossCTC.cpp 中的原始 CTC 算法实现（包括前向和后向模板）
-#include "LossCTC.cpp"
 #include <ATen/ATen.h>
 #include <ATen/Parallel.h>
 #include <ATen/Dispatch.h>
@@ -233,44 +231,258 @@ at::Tensor ctc_loss_batch_impl(
 
 } // namespace ctc_loss_impl
 
+/**
+ * 🔥 完整的手写 CTC 前向算法实现
+ * 基于 Graves et al. (2006) 论文算法
+ */
+template<typename scalar_t, typename target_t>
+std::tuple<at::Tensor, at::Tensor> ctc_forward_impl(
+    const at::Tensor& log_probs,        // [T, N, C] 对数概率
+    const at::Tensor& targets,          // [N, S] 目标序列
+    const at::Tensor& input_lengths,    // [N] 输入长度
+    const at::Tensor& target_lengths,   // [N] 目标长度
+    int64_t blank                       // 空白标签
+) {
+    int64_t T = log_probs.size(0);      // 时间步数
+    int64_t N = log_probs.size(1);      // 批次大小
+    int64_t C = log_probs.size(2);      // 类别数
+    int64_t S = targets.size(1);        // 最大目标长度
+    
+    // 🎯 创建输出张量
+    auto neg_log_likelihood = at::zeros({N}, log_probs.options());
+    auto log_alpha = at::full({N, T, 2*S+1}, -std::numeric_limits<scalar_t>::infinity(), log_probs.options());
+    
+    // 📊 获取数据访问器
+    auto log_probs_a = log_probs.accessor<scalar_t, 3>();
+    auto targets_a = targets.accessor<target_t, 2>();
+    auto input_lengths_a = input_lengths.accessor<int64_t, 1>();
+    auto target_lengths_a = target_lengths.accessor<int64_t, 1>();
+    auto neg_log_likelihood_a = neg_log_likelihood.accessor<scalar_t, 1>();
+    auto log_alpha_a = log_alpha.accessor<scalar_t, 3>();
+    
+    constexpr scalar_t neginf = -std::numeric_limits<scalar_t>::infinity();
+    
+    // 🔄 并行处理每个批次
+    at::parallel_for(0, N, 0, [&](int64_t start, int64_t end) {
+        for (int64_t n = start; n < end; ++n) {
+            int64_t input_length = input_lengths_a[n];
+            int64_t target_length = target_lengths_a[n];
+            
+            if (input_length == 0) {
+                neg_log_likelihood_a[n] = target_length == 0 ? 0 : std::numeric_limits<scalar_t>::infinity();
+                continue;
+            }
+            
+            // 🏁 初始化 t=0
+            log_alpha_a[n][0][0] = log_probs_a[0][n][blank];  // 空白开始
+            if (target_length > 0) {
+                log_alpha_a[n][0][1] = log_probs_a[0][n][targets_a[n][0]];  // 第一个字符开始
+            }
+            
+            // 🔄 前向动态规划
+            for (int64_t t = 1; t < input_length; ++t) {
+                for (int64_t s = 0; s < 2*target_length+1; ++s) {
+                    // 获取当前标签
+                    target_t current_label;
+                    if (s % 2 == 0) {
+                        current_label = static_cast<target_t>(blank);
+                    } else {
+                        current_label = targets_a[n][s/2];
+                    }
+                    
+                    scalar_t current_log_prob = log_probs_a[t][n][current_label];
+                    
+                    // 情况1：保持在当前位置
+                    scalar_t sum_log_prob = log_alpha_a[n][t-1][s];
+                    
+                    // 情况2：从前一个位置转移
+                    if (s > 0) {
+                        sum_log_prob = ctc_loss_impl::log_add(sum_log_prob, log_alpha_a[n][t-1][s-1]);
+                    }
+                    
+                    // 情况3：跳过重复字符
+                    if (s > 1 && (s % 2 == 0 || targets_a[n][s/2] != targets_a[n][s/2-1])) {
+                        sum_log_prob = ctc_loss_impl::log_add(sum_log_prob, log_alpha_a[n][t-1][s-2]);
+                    }
+                    
+                    log_alpha_a[n][t][s] = sum_log_prob + current_log_prob;
+                }
+            }
+            
+            // 🎯 计算最终概率
+            scalar_t final_log_prob = neginf;
+            if (target_length == 0) {
+                final_log_prob = log_alpha_a[n][input_length-1][0];
+            } else {
+                final_log_prob = log_alpha_a[n][input_length-1][2*target_length];
+                if (2*target_length-1 >= 0) {
+                    final_log_prob = ctc_loss_impl::log_add(final_log_prob, log_alpha_a[n][input_length-1][2*target_length-1]);
+                }
+            }
+            
+            neg_log_likelihood_a[n] = -final_log_prob;
+        }
+    });
+    
+    return std::make_tuple(neg_log_likelihood, log_alpha);
+}
+
+/**
+ * 🔥 完整的手写 CTC 后向算法实现
+ * 基于 Graves et al. (2006) 论文算法
+ */
+template<typename scalar_t, typename target_t>
+at::Tensor ctc_backward_impl(
+    const at::Tensor& grad_out,         // [N] 上游梯度
+    const at::Tensor& log_probs,        // [T, N, C] 对数概率
+    const at::Tensor& targets,          // [N, S] 目标序列
+    const at::Tensor& input_lengths,    // [N] 输入长度
+    const at::Tensor& target_lengths,   // [N] 目标长度
+    const at::Tensor& neg_log_likelihood, // [N] 负对数似然
+    const at::Tensor& log_alpha,        // [N, T, 2*S+1] 前向概率
+    int64_t blank                       // 空白标签
+) {
+    int64_t T = log_probs.size(0);
+    int64_t N = log_probs.size(1);
+    int64_t C = log_probs.size(2);
+    int64_t S = targets.size(1);
+    
+    // 🎯 创建梯度张量
+    auto grad_log_probs = at::zeros_like(log_probs);
+    auto log_beta = at::full({N, T, 2*S+1}, -std::numeric_limits<scalar_t>::infinity(), log_probs.options());
+    
+    // 📊 获取数据访问器
+    auto log_probs_a = log_probs.accessor<scalar_t, 3>();
+    auto targets_a = targets.accessor<target_t, 2>();
+    auto input_lengths_a = input_lengths.accessor<int64_t, 1>();
+    auto target_lengths_a = target_lengths.accessor<int64_t, 1>();
+    auto grad_out_a = grad_out.accessor<scalar_t, 1>();
+    auto neg_log_likelihood_a = neg_log_likelihood.accessor<scalar_t, 1>();
+    auto log_alpha_a = log_alpha.accessor<scalar_t, 3>();
+    auto grad_log_probs_a = grad_log_probs.accessor<scalar_t, 3>();
+    auto log_beta_a = log_beta.accessor<scalar_t, 3>();
+    
+    constexpr scalar_t neginf = -std::numeric_limits<scalar_t>::infinity();
+    
+    // 🔄 并行处理每个批次
+    at::parallel_for(0, N, 0, [&](int64_t start, int64_t end) {
+        for (int64_t n = start; n < end; ++n) {
+            int64_t input_length = input_lengths_a[n];
+            int64_t target_length = target_lengths_a[n];
+            scalar_t nll = neg_log_likelihood_a[n];
+            
+            if (input_length == 0) continue;
+            
+            // 🏁 初始化最后一个时间步的 beta
+            if (target_length == 0) {
+                log_beta_a[n][input_length-1][0] = log_probs_a[input_length-1][n][blank];
+            } else {
+                log_beta_a[n][input_length-1][2*target_length] = log_probs_a[input_length-1][n][blank];
+                if (2*target_length-1 >= 0) {
+                    target_t last_label = targets_a[n][target_length-1];
+                    log_beta_a[n][input_length-1][2*target_length-1] = log_probs_a[input_length-1][n][last_label];
+                }
+            }
+            
+            // 🔄 后向动态规划
+            for (int64_t t = input_length-2; t >= 0; --t) {
+                for (int64_t s = 0; s < 2*target_length+1; ++s) {
+                    // 获取当前标签
+                    target_t current_label;
+                    if (s % 2 == 0) {
+                        current_label = static_cast<target_t>(blank);
+                    } else {
+                        current_label = targets_a[n][s/2];
+                    }
+                    
+                    scalar_t current_log_prob = log_probs_a[t][n][current_label];
+                    
+                    // 从后续状态累积
+                    scalar_t sum_log_prob = log_beta_a[n][t+1][s];
+                    
+                    if (s < 2*target_length) {
+                        sum_log_prob = ctc_loss_impl::log_add(sum_log_prob, log_beta_a[n][t+1][s+1]);
+                    }
+                    
+                    if (s < 2*target_length-1) {
+                        target_t next_label = (s+2) % 2 == 0 ? static_cast<target_t>(blank) : targets_a[n][(s+2)/2];
+                        if (current_label != next_label) {
+                            sum_log_prob = ctc_loss_impl::log_add(sum_log_prob, log_beta_a[n][t+1][s+2]);
+                        }
+                    }
+                    
+                    log_beta_a[n][t][s] = sum_log_prob + current_log_prob;
+                }
+            }
+            
+            // 🎯 计算梯度
+            for (int64_t t = 0; t < input_length; ++t) {
+                for (int64_t c = 0; c < C; ++c) {
+                    scalar_t grad_sum = neginf;
+                    
+                    // 累积所有路径的 alpha * beta
+                    for (int64_t s = 0; s < 2*target_length+1; ++s) {
+                        target_t label_at_s;
+                        if (s % 2 == 0) {
+                            label_at_s = static_cast<target_t>(blank);
+                        } else {
+                            label_at_s = targets_a[n][s/2];
+                        }
+                        
+                        if (label_at_s == c) {
+                            scalar_t path_prob = log_alpha_a[n][t][s] + log_beta_a[n][t][s] - log_probs_a[t][n][c];
+                            grad_sum = ctc_loss_impl::log_add(grad_sum, path_prob);
+                        }
+                    }
+                    
+                    // 应用梯度公式
+                    scalar_t log_prob = log_probs_a[t][n][c];
+                    scalar_t gradient = std::exp(log_prob) - std::exp(grad_sum + nll - log_prob);
+                    grad_log_probs_a[t][n][c] = gradient * grad_out_a[n];
+                }
+            }
+        }
+    });
+    
+    return grad_log_probs;
+}
+
 // ====== 自定义 Autograd Function，支持前向与反向 ======
 class CTCLossFunction : public torch::autograd::Function<CTCLossFunction> {
 public:
-  // 前向：计算 loss，并保存需要的中间值用于反向
-    static torch::Tensor forward(torch::autograd::AutogradContext *ctx,
-                                                             const torch::Tensor &log_probs,
-                                                             const torch::Tensor &targets,
-                                                             const torch::Tensor &input_lengths,
-                                                             const torch::Tensor &target_lengths,
-                                                             int64_t blank,
-                                                             bool /*time_major*/) {
-        // 准备 CPU IntArrayRef 长度参数
-        auto ilc = input_lengths.to(torch::kCPU).to(torch::kLong).contiguous();
-        auto tlc = target_lengths.to(torch::kCPU).to(torch::kLong).contiguous();
-        at::IntArrayRef il(ilc.data_ptr<int64_t>(), ilc.numel());
-        at::IntArrayRef tl(tlc.data_ptr<int64_t>(), tlc.numel());
-        // 调用 LossCTC.cpp 中的前向模板，返回 neg_log_likelihood 和 log_alpha
+    // 前向：计算 loss，并保存需要的中间值用于反向
+    static torch::Tensor forward(
+        torch::autograd::AutogradContext *ctx,
+        const torch::Tensor &log_probs,
+        const torch::Tensor &targets,
+        const torch::Tensor &input_lengths,
+        const torch::Tensor &target_lengths,
+        int64_t blank,
+        bool /*time_major*/) {
+        
+        // 🔥 调用手写的前向算法
         torch::Tensor neg_nll, log_alpha;
-        AT_DISPATCH_FLOATING_TYPES(log_probs.scalar_type(), "ctc_loss_cpu_forward", [&]() {
-            using scalar_t = scalar_t;
-            using native_t = at::ScalarType;
+        AT_DISPATCH_FLOATING_TYPES(log_probs.scalar_type(), "ctc_loss_forward", [&]() {
             if (targets.scalar_type() == at::kLong) {
-                std::tie(neg_nll, log_alpha) = at::native::ctc_loss_cpu_template<scalar_t, native_t::kLong>(
-                        log_probs, targets, il, tl, blank);
+                std::tie(neg_nll, log_alpha) = ctc_forward_impl<scalar_t, int64_t>(
+                    log_probs, targets, input_lengths, target_lengths, blank);
             } else {
-                std::tie(neg_nll, log_alpha) = at::native::ctc_loss_cpu_template<scalar_t, native_t::kInt>(
-                        log_probs, targets, il, tl, blank);
+                std::tie(neg_nll, log_alpha) = ctc_forward_impl<scalar_t, int32_t>(
+                    log_probs, targets, input_lengths, target_lengths, blank);
             }
         });
+        
         // 保存用于 backward
         ctx->save_for_backward({log_probs, targets, input_lengths, target_lengths, neg_nll, log_alpha});
         ctx->saved_data["blank"] = blank;
         return neg_nll;
     }
 
-  // 反向：给定 grad_output, 实现 CTC Loss 的梯度计算
-    static torch::autograd::tensor_list backward(torch::autograd::AutogradContext *ctx,
-                                                                                             torch::autograd::tensor_list grad_outputs) {
+    // 反向：给定 grad_output, 实现 CTC Loss 的梯度计算
+    static torch::autograd::tensor_list backward(
+        torch::autograd::AutogradContext *ctx,
+        torch::autograd::tensor_list grad_outputs) {
+        
         // 获取保存变量和中间结果
         auto saved = ctx->get_saved_variables();
         auto log_probs = saved[0];
@@ -281,30 +493,25 @@ public:
         auto log_alpha = saved[5];
         int64_t blank = ctx->saved_data["blank"].toInt();
         torch::Tensor grad_out = grad_outputs[0];
-        // 准备 CPU IntArrayRef
-        auto ilc = input_lengths.to(torch::kCPU).to(torch::kLong).contiguous();
-        auto tlc = target_lengths.to(torch::kCPU).to(torch::kLong).contiguous();
-        at::IntArrayRef il(ilc.data_ptr<int64_t>(), ilc.numel());
-        at::IntArrayRef tl(tlc.data_ptr<int64_t>(), tlc.numel());
-        // 调用 LossCTC.cpp 中的后向模板
+        
+        // 🔥 调用手写的后向算法
         torch::Tensor grad_log_probs;
-        AT_DISPATCH_FLOATING_TYPES(log_probs.scalar_type(), "ctc_loss_cpu_backward", [&]() {
-            using scalar_t = scalar_t;
-            using native_t = at::ScalarType;
+        AT_DISPATCH_FLOATING_TYPES(log_probs.scalar_type(), "ctc_loss_backward", [&]() {
             if (targets.scalar_type() == at::kLong) {
-                grad_log_probs = at::native::ctc_loss_backward_cpu_template<scalar_t, native_t::kLong>(
-                    grad_out, log_probs, targets, il, tl,
-                    neg_nll, log_alpha, blank, /*zero_infinity=*/false);
+                grad_log_probs = ctc_backward_impl<scalar_t, int64_t>(
+                    grad_out, log_probs, targets, input_lengths, target_lengths,
+                    neg_nll, log_alpha, blank);
             } else {
-                grad_log_probs = at::native::ctc_loss_backward_cpu_template<scalar_t, native_t::kInt>(
-                    grad_out, log_probs, targets, il, tl,
-                    neg_nll, log_alpha, blank, /*zero_infinity=*/false);
+                grad_log_probs = ctc_backward_impl<scalar_t, int32_t>(
+                    grad_out, log_probs, targets, input_lengths, target_lengths,
+                    neg_nll, log_alpha, blank);
             }
         });
+        
         // 返回梯度
         return {grad_log_probs, torch::Tensor(), torch::Tensor(), torch::Tensor(), torch::Tensor(), torch::Tensor()};
     }
- };
+};
 
 // 替代 ctc_loss_complete，调用 Autograd Function
 torch::Tensor ctc_loss_complete(const torch::Tensor &log_probs,
