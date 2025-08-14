@@ -13,3 +13,5 @@ setup(
     ],
     cmdclass={'build_ext': BuildExtension}
 )
+
+# 编译命令 python setup.py build_ext --inplace
