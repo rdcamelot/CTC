@@ -21,6 +21,8 @@ def test_basic_ctc():
     # 创建对数概率 [T, N, C]
     log_probs = torch.randn(T, N, C, requires_grad=True)
     log_probs = torch.log_softmax(log_probs, dim=-1)
+    # Retain grad for non-leaf tensor after softmax
+    log_probs.retain_grad()
     
     # 创建目标序列 [N, S]
     targets = torch.tensor([

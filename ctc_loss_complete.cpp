@@ -47,14 +47,20 @@ std::vector<target_t> exten_targets ( const std::vector<target_t>& targets, targ
     return extended;
 }
 
+// O(1) 查询扩展标签序列元素，避免实际构造
+template<typename target_t>
+static inline target_t get_target_prime(const target_t* target, int64_t idx, int64_t BLANK) {
+    return (idx % 2 == 0) ? static_cast<target_t>(BLANK) : target[idx/2];
+}
+
 
 /**
  * 单个样本的前向动态规划算法
  */
 template<typename scalar_t, typename target_t>
 scalar_t ctc_loss_forward_single(
-    const at::Tensor& log_probs,    // [T, C] 对数概率；T-时间步数，C-类别数
-    const std::vector<target_t>& targets,  // 目标序列
+    const at::Tensor& log_probs,           // [T, C] 对数概率；T-时间步数，C-类别数
+    const at::Tensor& targets,             // [S] 目标序列
     int64_t input_length,           // 输入序列长度
     int64_t target_length,          // 目标序列长度
     int64_t num_classes,            // 类别数
@@ -65,11 +71,11 @@ scalar_t ctc_loss_forward_single(
         return -res;
     }
 
-    // 获取对数概率访问器
+    // 获取对数概率和目标访问器
     auto log_probs_a = log_probs.accessor<scalar_t, 2>();
-    // 创建扩展目标序列
-    auto extended_targets = exten_targets (targets, blank_label);
-    int64_t extended_length = extended_targets.size();
+    auto targets_a = targets.accessor<target_t, 1>();
+    // 扩展长度：2*target_length + 1，无需实际构造
+    int64_t extended_length = 2 * target_length + 1;
     
     // CTC 可达性检查
     if (input_length < target_length) { // 真实值的长度不能超过预测值的长度
@@ -78,32 +84,36 @@ scalar_t ctc_loss_forward_single(
     
     std::vector alpha(input_length, std::vector<scalar_t>(extended_length, neginf));
 
-    alpha[0][0] = log_probs_a[0][extended_targets[0]];  // 从空白开始
+    // 初始化 t=0，使用 get_target_prime 获取标签
+    alpha[0][0] = log_probs_a[0][get_target_prime(targets_a.data(), 0, blank_label)];  // 从空白开始
     if (extended_length > 1) {
-        alpha[0][1] = log_probs_a[0][extended_targets[1]];  // 从第一个字符开始
+        alpha[0][1] = log_probs_a[0][get_target_prime(targets_a.data(), 1, blank_label)];  // 从第一个字符开始
     }
     
-    // 🔄 前向传播
+    // 前向传播
     for (int64_t t = 1; t < input_length; t++) {
         for (int64_t s = 0; s < extended_length; s++) {
-            target_t current_label = extended_targets[s];
-            scalar_t log_prob = log_probs_a[t][current_label];
+            target_t current = get_target_prime(targets_a.data(), s, blank_label);
+            scalar_t log_prob = log_probs_a[t][current];
             
-            // 情况1：保持在当前位置
-            if (alpha[t-1][s] != neginf) {
-                alpha[t][s] = log_add(alpha[t][s], alpha[t-1][s] + log_prob);
+            // 停留
+            if (alpha[t - 1][s] != neginf) {
+                // 直接相加 (+ log_prob) 是在同一条路径上连续乘概率（对数域就是加法）。
+                // log_add 是把多条不同路径的概率“累加”到一起。
+                alpha[t][s] = log_add(alpha[t][s], alpha[t - 1][s] + log_prob);
             }
             
-            // 情况2：从前一个位置转移
-            if (s > 0 && alpha[t-1][s-1] != neginf) {
-                alpha[t][s] = log_add(alpha[t][s], alpha[t-1][s-1] + log_prob);
+            // 前一个位置转移
+            if (s > 0 && alpha[t - 1][s - 1] != neginf) {
+                alpha[t][s] = log_add(alpha[t][s], alpha[t - 1][s - 1] + log_prob);
             }
             
-            // 情况3：跳过重复字符（仅当当前不是空白且与前一个字符不同）
-            if (s > 1 && current_label != blank_label && 
-                current_label != extended_targets[s-2] && 
-                alpha[t-1][s-2] != neginf) {
-                alpha[t][s] = log_add(alpha[t][s], alpha[t-1][s-2] + log_prob);
+            // 跳跃两格：当前不是空白且与前一个字符不同
+            if (s > 1 && alpha[t - 1][s - 2] != neginf) {
+                target_t pre_2 = get_target_prime(targets_a.data(), s - 2, blank_label);
+                if (current != blank_label && current != pre_2) {
+                    alpha[t][s] = log_add(alpha[t][s], alpha[t - 1][s - 2] + log_prob);
+                }
             }
         }
     }
@@ -112,18 +122,16 @@ scalar_t ctc_loss_forward_single(
     scalar_t final_prob = neginf;
     int64_t last_time = input_length - 1;
     
-    // 可以在最后一个位置或倒数第二个位置结束
     final_prob = log_add(final_prob, alpha[last_time][extended_length - 1]);
     if (extended_length > 1) {
         final_prob = log_add(final_prob, alpha[last_time][extended_length - 2]);
     }
     
-    return -final_prob;  // 返回负对数似然作为损失
+    return -final_prob; 
 }
 
 /**
- * 🔄 批处理 CTC Loss 计算
- * 处理整个批次的 CTC Loss 计算
+ * 批处理 CTC Loss 计算
  */
 template<typename scalar_t, typename target_t>
 at::Tensor ctc_loss_batch_impl(
@@ -134,7 +142,6 @@ at::Tensor ctc_loss_batch_impl(
     int64_t blank,                      // 空白标签
     bool time_major                     // 是否时间维在前
 ) {
-    // 🔍 获取维度信息
     int64_t batch_size, max_input_length, num_classes;
     if (time_major) {
         max_input_length = log_probs.size(0);
@@ -148,18 +155,24 @@ at::Tensor ctc_loss_batch_impl(
     
     int64_t max_target_length = targets.size(1);
     
-    // 🎯 创建输出张量
+    // 输出张量
+    // 创建一个长度为 `batch_size` 的一维张量，log_probs.options 拷贝它的 dtype,device 等属性
     auto losses = at::zeros({batch_size}, log_probs.options());
     
-    // 📊 获取数据访问器
+    // 获取数据访问器
     auto log_probs_a = log_probs.accessor<scalar_t, 3>();
     auto targets_a = targets.accessor<target_t, 2>();
     auto input_lengths_a = input_lengths.accessor<int64_t, 1>();
     auto target_lengths_a = target_lengths.accessor<int64_t, 1>();
     auto losses_a = losses.accessor<scalar_t, 1>();
     
-    // 🔄 并行处理每个样本
+    // 并行处理每个样本
+    // 第一个参数 0 和第二个参数 batch_size 指明了要并行的索引区间 [0, batch_size)
+    // 第三个参数为 0 表明根据数据量等自行切块
+    // 最后的lambda中 start 和 end 就是一个线程子区间中的起止索引
     at::parallel_for(0, batch_size, 0, [&](int64_t start, int64_t end) {
+        // 该块中的样本逐个计算
+        // 所有线程并行运行
         for (int64_t b = start; b < end; ++b) {
             int64_t input_length = input_lengths_a[b];
             int64_t target_length = target_lengths_a[b];
@@ -170,22 +183,15 @@ at::Tensor ctc_loss_batch_impl(
                 continue;
             }
             
-            // 提取目标序列
-            std::vector<target_t> target_seq;
-            target_seq.reserve(target_length);
-            for (int64_t i = 0; i < target_length; ++i) {
-                target_seq.push_back(targets_a[b][i]);
-            }
+            // contiguous() 确保在内存中是连续存储的
+            // 如果 time_major ，表示为 [T, N, C]，批次维在第一维，因此用 select 在第一维上切片
+            at::Tensor sample_log_probs = time_major ? log_probs.select(1, b).contiguous() : log_probs[b].contiguous();
+            at::Tensor sample_targets = targets.select(0, b);
             
-            // 🧮 计算单个样本的 CTC Loss，直接切片并使用连续 Tensor 数据
-            // 获取样本的 [T, C] 对数概率切片
-            at::Tensor sample_log_probs = time_major
-                ? log_probs.select(1, b).contiguous()
-                : log_probs[b].contiguous();
-            // 调用单样本前向算法，传入数据指针
+            // 调用单样本前向算法
             scalar_t loss = ctc_loss_forward_single<scalar_t, target_t>(
-                sample_log_probs.data_ptr<scalar_t>(),
-                target_seq,
+                sample_log_probs,
+                sample_targets,
                 input_length,
                 target_length,
                 num_classes,
@@ -253,14 +259,14 @@ std::tuple<at::Tensor, at::Tensor> ctc_forward_impl(
             for (int64_t t = 1; t < input_length; ++t) {
                 for (int64_t s = 0; s < 2*target_length+1; ++s) {
                     // 获取当前标签
-                    target_t current_label;
+                    target_t current;
                     if (s % 2 == 0) {
-                        current_label = static_cast<target_t>(blank);
+                        current = static_cast<target_t>(blank);
                     } else {
-                        current_label = targets_a[n][s/2];
+                        current = targets_a[n][s/2];
                     }
                     
-                    scalar_t current_log_prob = log_probs_a[t][n][current_label];
+                    scalar_t current_log_prob = log_probs_a[t][n][current];
                     
                     // 情况1：保持在当前位置
                     scalar_t sum_log_prob = log_alpha_a[n][t-1][s];
@@ -358,14 +364,14 @@ at::Tensor ctc_backward_impl(
             for (int64_t t = input_length-2; t >= 0; --t) {
                 for (int64_t s = 0; s < 2*target_length+1; ++s) {
                     // 获取当前标签
-                    target_t current_label;
+                    target_t current;
                     if (s % 2 == 0) {
-                        current_label = static_cast<target_t>(blank);
+                        current = static_cast<target_t>(blank);
                     } else {
-                        current_label = targets_a[n][s/2];
+                        current = targets_a[n][s/2];
                     }
                     
-                    scalar_t current_log_prob = log_probs_a[t][n][current_label];
+                    scalar_t current_log_prob = log_probs_a[t][n][current];
                     
                     // 从后续状态累积
                     scalar_t sum_log_prob = log_beta_a[n][t+1][s];
@@ -376,7 +382,7 @@ at::Tensor ctc_backward_impl(
                     
                     if (s < 2*target_length-1) {
                         target_t next_label = (s+2) % 2 == 0 ? static_cast<target_t>(blank) : targets_a[n][(s+2)/2];
-                        if (current_label != next_label) {
+                        if (current != next_label) {
                             sum_log_prob = ctc_loss_impl::log_add(sum_log_prob, log_beta_a[n][t+1][s+2]);
                         }
                     }
