@@ -1,10 +1,3 @@
-/**
- * 完整 CTC Loss 实现
- * 基于 PyTorch LossCTC.cpp，重新实现为独立扩展
- * 作者: GitHub Copilot
- * 日期: 2025-08-13
- */
-
 #include <torch/extension.h>
 #include <ATen/ATen.h>
 #include <ATen/Parallel.h>
@@ -14,46 +7,39 @@
 #include <cmath>
 #include <limits>
 
-// 自定义命名空间，避免和 PyTorch 冲突
 namespace ctc_loss_impl {
-
-// 🔸 常量定义
-constexpr double NEG_INF = -std::numeric_limits<double>::infinity();
+constexpr double neginf = -std::numeric_limits<double>::infinity();
 
 /**
- * 🧮 对数加法函数（数值稳定版本）
+ * 对数加法函数（数值稳定版本）
  * log_add(a, b) = log(exp(a) + exp(b))
- * 使用数值稳定的实现避免溢出
  */
 template<typename scalar_t>
 inline scalar_t log_add(scalar_t a, scalar_t b) {
-    if (a == NEG_INF) return b;
-    if (b == NEG_INF) return a;
+    if (a == neginf) return b;
+    if (b == neginf) return a;
     
-    // 确保 a >= b 以保持数值稳定性
     if (a < b) std::swap(a, b);
     
     scalar_t diff = b - a;
-    if (diff < -20) return a;  // exp(diff) ≈ 0
+    if (diff < -20) return a;
     
     return a + std::log1p(std::exp(diff));
+    // 等价于 log(1 + exp(diff))
 }
 
 /**
- * 🔄 创建扩展标签序列
+ * 创建扩展标签序列
  * 在原始标签之间插入空白符，用于 CTC 对齐
  * 例如：[1, 2] -> [blank, 1, blank, 2, blank]
  */
 template<typename target_t>
-std::vector<target_t> create_extended_targets(
-    const std::vector<target_t>& targets,
-    target_t blank_label
-) {
+std::vector<target_t> exten_targets ( const std::vector<target_t>& targets, target_t blank_label) {
     std::vector<target_t> extended;
     extended.reserve(2 * targets.size() + 1);
     
     extended.push_back(blank_label);
-    for (size_t i = 0; i < targets.size(); ++i) {
+    for (int i = 0; i < targets.size(); i++) {
         extended.push_back(targets[i]);
         extended.push_back(blank_label);
     }
@@ -61,78 +47,69 @@ std::vector<target_t> create_extended_targets(
     return extended;
 }
 
+
 /**
- * 🔍 CTC 前向算法实现
- * 计算给定输入序列和目标序列的 CTC 概率
+ * 单个样本的前向动态规划算法
  */
 template<typename scalar_t, typename target_t>
 scalar_t ctc_loss_forward_single(
-    const scalar_t* log_probs,      // [T, C] 对数概率
+    const at::Tensor& log_probs,    // [T, C] 对数概率；T-时间步数，C-类别数
     const std::vector<target_t>& targets,  // 目标序列
     int64_t input_length,           // 输入序列长度
     int64_t target_length,          // 目标序列长度
     int64_t num_classes,            // 类别数
     target_t blank_label            // 空白标签
-) {
-    // 边界情况检查
-    if (target_length == 0) {
-        // 空目标：只能输出空白符
-        scalar_t result = 0;
-        for (int64_t t = 0; t < input_length; ++t) {
-            result += log_probs[t * num_classes + blank_label];
-        }
-        return -result;  // 返回负对数似然
+) {    
+    if (input_length == 0) {
+        scalar_t res = target_length == 0 ? 0 : -std::numeric_limits<scalar_t>::infinity();
+        return -res;
     }
-    
+
+    // 获取对数概率访问器
+    auto log_probs_a = log_probs.accessor<scalar_t, 2>();
     // 创建扩展目标序列
-    auto extended_targets = create_extended_targets(targets, blank_label);
+    auto extended_targets = exten_targets (targets, blank_label);
     int64_t extended_length = extended_targets.size();
     
     // CTC 可达性检查
-    if (input_length < target_length || input_length < (target_length + 1) / 2) {
+    if (input_length < target_length) { // 真实值的长度不能超过预测值的长度
         return std::numeric_limits<scalar_t>::infinity();
     }
     
-    // 🎯 动态规划表格
-    // alpha[t][s] = 在时间 t 到达扩展目标位置 s 的对数概率
-    std::vector<std::vector<scalar_t>> alpha(
-        input_length, 
-        std::vector<scalar_t>(extended_length, NEG_INF)
-    );
-    
-    // 🏁 初始化第一个时间步
-    alpha[0][0] = log_probs[extended_targets[0]];  // 从空白开始
+    std::vector alpha(input_length, std::vector<scalar_t>(extended_length, neginf));
+
+    alpha[0][0] = log_probs_a[0][extended_targets[0]];  // 从空白开始
     if (extended_length > 1) {
-        alpha[0][1] = log_probs[extended_targets[1]];  // 从第一个字符开始
+        alpha[0][1] = log_probs_a[0][extended_targets[1]];  // 从第一个字符开始
     }
     
     // 🔄 前向传播
-    for (int64_t t = 1; t < input_length; ++t) {
-        for (int64_t s = 0; s < extended_length; ++s) {
+    for (int64_t t = 1; t < input_length; t++) {
+        for (int64_t s = 0; s < extended_length; s++) {
             target_t current_label = extended_targets[s];
-            scalar_t log_prob = log_probs[t * num_classes + current_label];
+            scalar_t log_prob = log_probs_a[t][current_label];
             
             // 情况1：保持在当前位置
-            if (alpha[t-1][s] != NEG_INF) {
+            if (alpha[t-1][s] != neginf) {
                 alpha[t][s] = log_add(alpha[t][s], alpha[t-1][s] + log_prob);
             }
             
             // 情况2：从前一个位置转移
-            if (s > 0 && alpha[t-1][s-1] != NEG_INF) {
+            if (s > 0 && alpha[t-1][s-1] != neginf) {
                 alpha[t][s] = log_add(alpha[t][s], alpha[t-1][s-1] + log_prob);
             }
             
             // 情况3：跳过重复字符（仅当当前不是空白且与前一个字符不同）
             if (s > 1 && current_label != blank_label && 
                 current_label != extended_targets[s-2] && 
-                alpha[t-1][s-2] != NEG_INF) {
+                alpha[t-1][s-2] != neginf) {
                 alpha[t][s] = log_add(alpha[t][s], alpha[t-1][s-2] + log_prob);
             }
         }
     }
     
     // 🎯 计算最终概率
-    scalar_t final_prob = NEG_INF;
+    scalar_t final_prob = neginf;
     int64_t last_time = input_length - 1;
     
     // 可以在最后一个位置或倒数第二个位置结束
@@ -200,21 +177,14 @@ at::Tensor ctc_loss_batch_impl(
                 target_seq.push_back(targets_a[b][i]);
             }
             
-            // 准备概率数据
-            std::vector<scalar_t> log_prob_data(input_length * num_classes);
-            for (int64_t t = 0; t < input_length; ++t) {
-                for (int64_t c = 0; c < num_classes; ++c) {
-                    if (time_major) {
-                        log_prob_data[t * num_classes + c] = log_probs_a[t][b][c];
-                    } else {
-                        log_prob_data[t * num_classes + c] = log_probs_a[b][t][c];
-                    }
-                }
-            }
-            
-            // 🧮 计算单个样本的 CTC Loss
+            // 🧮 计算单个样本的 CTC Loss，直接切片并使用连续 Tensor 数据
+            // 获取样本的 [T, C] 对数概率切片
+            at::Tensor sample_log_probs = time_major
+                ? log_probs.select(1, b).contiguous()
+                : log_probs[b].contiguous();
+            // 调用单样本前向算法，传入数据指针
             scalar_t loss = ctc_loss_forward_single<scalar_t, target_t>(
-                log_prob_data.data(),
+                sample_log_probs.data_ptr<scalar_t>(),
                 target_seq,
                 input_length,
                 target_length,

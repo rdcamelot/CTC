@@ -1,4 +1,3 @@
-#!/usr/bin/env python
 """
 完整 CTC Loss 测试脚本
 测试手写的前向和后向算法实现

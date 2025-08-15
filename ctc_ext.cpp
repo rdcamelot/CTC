@@ -1,7 +1,8 @@
 // ctc_ext.cpp: wrapper for custom CTC loss implementation
+// 连接 C++ 实现和 Python 接口
 #include <torch/extension.h>
-// 包含独立的算法实现文件
-#include "ctc_loss_complete.cpp"
+#include "ctc_loss_complete.cpp" 
+// 导入 ctc_loss_complete 函数; 导入ctc_loss_impl 命名空间
 
 // 绑定独立实现的 ctc_loss_complete
 // 在 ctc_loss_complete.cpp 中定义：
@@ -9,7 +10,7 @@
 
 // 用于验证调用的是自定义实现的版本号函数
 int64_t lossctc_version() {
-    return 100; // 自定义版本号，可在 LossCTC.cpp 修改后同步更新
+    return 101; // 自定义版本号
 }
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
