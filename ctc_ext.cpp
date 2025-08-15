@@ -10,7 +10,7 @@
 
 // 用于验证调用的是自定义实现的版本号函数
 int64_t lossctc_version() {
-    return 102; // 自定义版本号
+    return 103; // 自定义版本号，已更新
 }
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {

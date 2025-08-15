@@ -48,9 +48,21 @@ std::vector<target_t> exten_targets ( const std::vector<target_t>& targets, targ
 }
 
 // O(1) 查询扩展标签序列元素，避免实际构造
+// Safely index extended target sequence: return BLANK for even idx or padding positions
 template<typename target_t>
-static inline target_t get_target_prime(const target_t* target, int64_t idx, int64_t BLANK) {
-    return (idx % 2 == 0) ? static_cast<target_t>(BLANK) : target[idx/2];
+static inline target_t get_target_prime(const target_t* target,
+                                        int64_t idx,
+                                        int64_t BLANK,
+                                        int64_t target_length) {
+    if (idx % 2 == 0) {
+        return static_cast<target_t>(BLANK);
+    }
+    int64_t pos = idx / 2;
+    // if beyond real target, treat as BLANK (padding)
+    if (pos < 0 || pos >= target_length) {
+        return static_cast<target_t>(BLANK);
+    }
+    return target[pos];
 }
 
 
@@ -90,15 +102,15 @@ std::tuple<scalar_t, at::Tensor> ctc_loss_forward_single(
     // std::vector alpha(input_length, std::vector<scalar_t>(extended_length, neginf));
 
     // 初始化 t=0，使用 get_target_prime 获取标签
-    log_alpha_a[0][0] = log_probs_a[0][get_target_prime(targets_a.data(), 0, blank_label)];  // 从空白开始
+    log_alpha_a[0][0] = log_probs_a[0][get_target_prime(targets_a.data(), 0, blank_label, target_length)];  // 从空白开始
     if (extended_length > 1) {
-        log_alpha_a[0][1] = log_probs_a[0][get_target_prime(targets_a.data(), 1, blank_label)];  // 从第一个字符开始
+        log_alpha_a[0][1] = log_probs_a[0][get_target_prime(targets_a.data(), 1, blank_label, target_length)];  // 从第一个字符开始
     }
     
     // 前向传播
     for (int64_t t = 1; t < input_length; t++) {
         for (int64_t s = 0; s < extended_length; s++) {
-            target_t current = get_target_prime(targets_a.data(), s, blank_label);
+            target_t current = get_target_prime(targets_a.data(), s, blank_label, target_length);
             scalar_t log_prob = log_probs_a[t][current];
             
             // 停留
@@ -115,7 +127,7 @@ std::tuple<scalar_t, at::Tensor> ctc_loss_forward_single(
             
             // 跳跃两格：当前不是空白且与前一个字符不同
             if (s > 1 && log_alpha_a[t - 1][s - 2] != neginf) {
-                target_t pre_2 = get_target_prime(targets_a.data(), s - 2, blank_label);
+                target_t pre_2 = get_target_prime(targets_a.data(), s - 2, blank_label, target_length);
                 if (current != blank_label && current != pre_2) {
                     log_alpha_a[t][s] = log_add(log_alpha_a[t][s], log_alpha_a[t - 1][s - 2] + log_prob);
                 }
