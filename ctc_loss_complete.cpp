@@ -330,12 +330,14 @@ at::Tensor ctc_loss_backward_impl(
             int64_t T = input_lengths_a[n];
             int64_t S = target_lengths_a[n];
             if (T <= 0) continue;
+            // 如果 loss 是无穷，跳过该样本，保持梯度为 0
+            scalar_t nll_scalar = neg_nll_a[n];
+            if (std::isinf(nll_scalar)) continue;
             // 切片
             at::Tensor sample_log_probs = time_major ? log_probs.select(1,n).contiguous() : log_probs[n].contiguous();
             at::Tensor sample_targets   = targets.select(0,n);
             at::Tensor sample_log_alpha = log_alpha.select(0,n);
             scalar_t grad_scalar        = grad_out_a[n];
-            scalar_t nll_scalar         = neg_nll_a[n];
             // 调用单样本后向
             at::Tensor grad_single = ctc_loss_backward_single<scalar_t,target_t>(
                 grad_scalar,
