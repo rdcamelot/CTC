@@ -12,15 +12,26 @@ PyTorch 内置的 CTC Loss 在多卡/单卡下其实是用 NCCL（GPU 上的通�
 导致和我们纯 CPU 单线程的手写实现相比，会出现 1e-5～1e-3 量级的差异。
 """
 
+"""
+前向最大差衡量「loss 计算」的数值对齐程度；
+反向最大差衡量「梯度计算」的数值对齐程度。
+"""
+
 import torch
 import torch.nn.functional as F
 import ctc_ext
 import sys
+import random
+import time
 
 def test_randomized_ctc():
-    torch.manual_seed(0)
+    # 每轮使用不同随机种子，并打印以便复现
     # 随机测试多组
     for i in range(10):  # 增加测试轮数到10次
+        seed = random.randrange(2**31)
+        torch.manual_seed(seed)
+        print(f"🔑 第 {i+1} 轮随机种子: {seed}")
+
         # 随机维度（拓展难度）
         T = torch.randint(3, 13, (1,)).item()    # 时间步 3-12
         N = torch.randint(1, 6, (1,)).item()     # 批次 1-5
@@ -72,16 +83,17 @@ def test_randomized_ctc():
         loss_b = builtin_loss.tolist()
         max_forward_diff = max(abs(lc - lb) for lc, lb in zip(loss_c, loss_b))
         # 本轮测试参数
-        print(f"🔄 第 {i+1} 轮 | T={T}, N={N}, C={C}, S={S}, targets={targets.tolist()}")
+        print(f"🔄 第 {i+1} 轮 | T={T}, N={N}, C={C}, S={S}")
+        print(f"    targets: {targets.tolist()}")
         # 前向结果对比表格
-        print(f"\n索引   自定义损失     内置损失    绝对差")
+        print("\n索引  自定义损失  内置损失  前向绝对差")
         for j, (lc, lb) in enumerate(zip(loss_c, loss_b)):
             diff = abs(lc - lb)
             print(f"{j:3d} {lc:12.6f} {lb:12.6f} {diff:10.6f}")
 
         # 若存在无限损失，则跳过后向校验
         if torch.isinf(custom_loss).any() or torch.isinf(builtin_loss).any():
-            print("⚠️ 检测到无限损失，跳过后向校验，继续下一轮\n")
+            print(f"⚠️ 检测到无限损失 (Inf)，此轮前向最大差={max_forward_diff:.6f}，跳过反向校验\n")
             continue
         # 计算反向梯度
         custom_loss.sum().backward()
