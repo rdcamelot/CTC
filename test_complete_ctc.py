@@ -6,6 +6,9 @@
 import torch
 import ctc_ext
 import numpy as np
+import argparse
+import json
+import sys
 
 def test_basic_ctc():
     """基础 CTC 测试"""
@@ -74,14 +77,14 @@ def test_with_pytorch_comparison():
     
     torch.manual_seed(42)
     
-    # 创建相同的测试数据
-    T, N, C = 4, 1, 3
+    # 创建相同的测试数据，使用单样本 N=1 以匹配 targets 的形状
+    T, N, C = 4, 1, 9
     log_probs = torch.randn(T, N, C, requires_grad=True)
     log_probs = torch.log_softmax(log_probs, dim=-1)
     
-    targets = torch.tensor([[1, 2]], dtype=torch.long)
-    input_lengths = torch.tensor([4], dtype=torch.long)
-    target_lengths = torch.tensor([2], dtype=torch.long)
+    targets = torch.tensor([[1, 2]], dtype=torch.long)  # 1D targets for N=1
+    input_lengths = torch.tensor([4] * N, dtype=torch.long)
+    target_lengths = torch.tensor([2] * N, dtype=torch.long)
     blank = 0
     
     # 使用我们的实现
@@ -154,7 +157,44 @@ def test_version():
     """测试版本信息"""
     print(f"\n📦 扩展版本: {ctc_ext.version()}")
 
+def test_custom_ctc(T, N, C, S, targets, blank=0, time_major=True):
+    """自定义输入测试，用于快速验证指定参数的 CTCLoss"""
+    print(f"⚙️ 自定义测试: T={T}, N={N}, C={C}, S={S}")
+    print(f"    targets: {targets.tolist()}")
+    # 构造对数概率
+    log_probs = torch.randn(T, N, C, requires_grad=True)
+    log_probs = torch.log_softmax(log_probs, dim=-1)
+    log_probs.retain_grad()
+    # 长度信息
+    input_lengths = torch.full((N,), T, dtype=torch.long)
+    target_lengths = torch.tensor([len(row) for row in targets.tolist()], dtype=torch.long)
+    # 调用扩展
+    custom_loss = ctc_ext.ctc_loss(log_probs, targets, input_lengths, target_lengths, blank, time_major)
+    print(f"    自定义实现损失: {custom_loss.tolist()}")
+    try:
+        custom_loss.sum().backward()
+        grad_stats = (log_probs.grad.mean().item(), log_probs.grad.std().item(), log_probs.grad.min().item(), log_probs.grad.max().item())
+        print(f"    梯度统计: mean={grad_stats[0]:.6f}, std={grad_stats[1]:.6f}, range=[{grad_stats[2]:.6f}, {grad_stats[3]:.6f}]")
+    except Exception as e:
+        print(f"    反向传播失败: {e}")
+
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--custom', action='store_true', help='执行自定义参数测试')
+    parser.add_argument('--T', type=int, help='时间步长度')
+    parser.add_argument('--N', type=int, help='批次大小')
+    parser.add_argument('--C', type=int, help='类别数')
+    parser.add_argument('--S', type=int, help='目标长度')
+    parser.add_argument('--targets', type=str, help='JSON格式的targets列表')
+    args = parser.parse_args()
+    if args.custom:
+        if None in (args.T, args.N, args.C, args.S, args.targets):
+            print('请同时指定 --T --N --C --S --targets')
+            sys.exit(1)
+        tgt = torch.tensor(json.loads(args.targets), dtype=torch.long)
+        test_custom_ctc(args.T, args.N, args.C, args.S, tgt)
+        sys.exit(0)
+
     print("🎯 完整 CTC Loss 实现测试")
     print("=" * 50)
     

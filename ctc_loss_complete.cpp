@@ -250,7 +250,7 @@ at::Tensor ctc_loss_backward_single(
     int64_t input_length,
     int64_t target_length,
     scalar_t nll_single,                    // 单样本负对数似然，用于归一化
-    const at::Tensor& sample_log_alpha,     // [T, 2*S+1]
+    const at::Tensor& sample_log_alpha,     // [T, 2 * S + 1]
     int64_t blank
 ) {
     int64_t T = input_length;
@@ -274,7 +274,6 @@ at::Tensor ctc_loss_backward_single(
     // 后向动态规划
     for (int64_t t = T - 2; t >= 0; t--) {
         for (int64_t s = 0; s < L; s++) {
-            // 使用 get_target_prime 安全索引当前标签
             target_t cur_label = get_target_prime(targets_a.data(), s, blank, target_length);
             scalar_t log_prob = log_probs_a[t][cur_label];
             scalar_t sum = log_beta_a[t + 1][s];
@@ -294,10 +293,10 @@ at::Tensor ctc_loss_backward_single(
         for (int64_t c = 0; c < log_probs_a.size(1); ++c) {
             scalar_t grad_sum = neginf;
             for (int64_t s = 0; s < L; ++s) {
-                // 使用 get_target_prime 安全获取扩展标签
                 target_t lbl = get_target_prime(targets_a.data(), s, blank, target_length);
                 if (lbl == c) {
-                    // 累加 log_alpha + log_beta，延后除以概率的操作
+                    // 累加 log_alpha + log_beta
+                    // 在对数域里先把乘法（概率相乘）转成加法，再用数值稳定的 log-sum-exp 合并多条路径的概率
                     grad_sum = log_add(grad_sum, log_alpha_a[t][s] + log_beta_a[t][s]);
                 }
             }
@@ -317,7 +316,7 @@ at::Tensor ctc_loss_backward_impl(
     const at::Tensor& input_lengths,      // [N] 输入长度
     const at::Tensor& target_lengths,     // [N] 目标长度
     const at::Tensor& neg_log_likelihood, // [N] 负对数似然
-    const at::Tensor& log_alpha,          // [N, T, 2*S+1] 前向概率
+    const at::Tensor& log_alpha,          // [N, T, 2 * S + 1] 前向概率
     int64_t blank,                        // 空白标签
     bool time_major                       // 是否时间维在前
 ) {
@@ -341,9 +340,9 @@ at::Tensor ctc_loss_backward_impl(
             scalar_t nll_scalar = neg_nll_a[n];
             if (std::isinf(nll_scalar)) continue;
             at::Tensor sample_log_probs = time_major ? log_probs.select(1, n).contiguous() : log_probs[n].contiguous();
-            at::Tensor sample_targets   = targets.select(0, n);
+            at::Tensor sample_targets = targets.select(0, n);
             at::Tensor sample_log_alpha = log_alpha.select(0, n);
-            scalar_t grad_scalar        = grad_out_a[n];
+            scalar_t grad_scalar = grad_out_a[n];
             // 调用单样本后向
             at::Tensor grad_single = ctc_loss_backward_single<scalar_t,target_t>(
                 grad_scalar,
@@ -371,7 +370,10 @@ at::Tensor ctc_loss_backward_impl(
 
 
 // ====== 自定义 Autograd Function，支持前向与反向 ======
-class CTCLossFunction : public torch::autograd::Function<CTCLossFunction> {
+class CTCLossFunction : 
+// 定义一个 CTCLossFunction 的类，继承于 autograd::Function ，并将自己作为模板参数传入
+public torch::autograd::Function<CTCLossFunction> {
+// 继承后可以重载两个静态函数 forward 和 backward ，从而在前向计算和反向求导时，插入 CTC 实现 
 public:
     // 前向：计算 loss，并保存需要的中间值用于反向
     static torch::Tensor forward(
@@ -383,7 +385,7 @@ public:
         int64_t blank,
         bool time_major) {
         
-        // 🔥 调用手写的前向算法
+        // 调用手写的前向算法
         torch::Tensor neg_nll, log_alpha;
         AT_DISPATCH_FLOATING_TYPES(log_probs.scalar_type(), "ctc_loss_forward", [&]() {
             if (targets.scalar_type() == at::kLong) {
@@ -395,6 +397,8 @@ public:
             }
         });
         
+        // ctx 是用于在 forward 和 backward 之间传递信息的容器
+        // save_for_backward(...)：把后向计算需要的张量存起来，PyTorch 会在执行反向时把它们还原。
         // 保存用于 backward
         ctx->save_for_backward({log_probs, targets, input_lengths, target_lengths, neg_nll, log_alpha});
         ctx->saved_data["blank"] = blank;
@@ -403,6 +407,9 @@ public:
     }
 
     // 反向：给定 grad_output, 实现 CTC Loss 的梯度计算
+    // grad_outputs 是由 PyTorch 的 Autograd 引擎在反向传播时自动填充并传给定义的 backward 函数
+    // 不需要也不能在外部显式传入
+    // grad_outputs 是一个 tensor_list，它包含了对 forward 返回的每个 Tensor 的上游梯度
     static torch::autograd::tensor_list backward(
         torch::autograd::AutogradContext *ctx,
         torch::autograd::tensor_list grad_outputs) {
@@ -434,11 +441,15 @@ public:
         });
         
         // 返回梯度
+        // 返回列表的长度和 forward 接受的输入参数数目一一对应。
+        // 除了第一个 grad_log_probs（我们实际计算出的梯度）之外，其它输入（如 targets、input_lengths、blank 等）在计算图里都不需要梯度，所以用空 Tensor() 占位。
         return {grad_log_probs, torch::Tensor(), torch::Tensor(), torch::Tensor(), torch::Tensor(), torch::Tensor()};
+        // 「当前节点对每个 forward 输入的梯度」，会继续往下传给更前面的算子
     }
 };
 
-// 替代 ctc_loss_complete，调用 Autograd Function
+
+// 调用 Autograd Function
 torch::Tensor ctc_loss_complete(const torch::Tensor &log_probs,
                                 const torch::Tensor &targets,
                                 const torch::Tensor &input_lengths,
